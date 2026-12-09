@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tombstone Viewer</title>
+<!--
+  墓碑查看器：浏览器直接打开，拖入 ExitTraceRecorder 保存的 *.tombstone.pb（Android 12+ protobuf 墓碑）。
+  也可以拖入 *.anr.txt / 文本墓碑，按纯文本展示。纯本地解析，不联网、不上传。
+  字段号依据 AOSP system/core/debuggerd/proto/tombstone.proto。
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--font-sans,system-ui,-apple-system,sans-serif);background:var(--background,#fff);color:var(--foreground,#171717);font-size:13px;line-height:1.45}
+.mono{font-family:var(--font-mono,ui-monospace,Menlo,Consolas,monospace)}
+.muted{color:var(--muted-foreground,#737373)}
+h2{font-size:15px;margin:24px 0 8px}
+#drop{border:2px dashed var(--border,#d4d4d4);border-radius:var(--radius,8px);padding:28px 16px;text-align:center;cursor:pointer}
+#drop.over{border-color:var(--primary,#2563eb);background:var(--muted,#f5f5f5)}
+.toolbar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:10px 0}
+input,select,button{font:inherit;padding:4px 8px;border:1px solid var(--input,#d4d4d4);border-radius:6px;background:var(--background,#fff);color:var(--foreground,#171717)}
+button{cursor:pointer}button:hover{background:var(--accent,#f5f5f5);color:var(--accent-foreground,#171717)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+.kv{border:1px solid var(--border,#e5e5e5);border-radius:var(--radius,8px);padding:8px 10px;overflow-wrap:anywhere}
+.kv b{display:block;font-size:11px;color:var(--muted-foreground,#737373);font-weight:500;margin-bottom:2px}
+.sig{border:1px solid var(--destructive,#dc2626);border-radius:var(--radius,8px);padding:16px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+.sig .big{font-size:22px;font-weight:700;color:var(--destructive,#dc2626)}
+.warn{border-left:3px solid var(--chart-4,#d97706);padding:4px 10px;margin:8px 0;background:var(--muted,#f5f5f5);border-radius:4px}
+.bar{display:flex;height:20px;border-radius:4px;overflow:hidden;margin:6px 0}
+.legend span{margin-right:14px;white-space:nowrap;display:inline-block}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:3px 6px;border-bottom:1px solid var(--border,#e5e5e5);vertical-align:top}
+th{font-weight:600;font-size:12px;color:var(--muted-foreground,#737373)}
+tr.fr td{font-size:12px;overflow-wrap:anywhere}
+.k-app{border-left:3px solid var(--chart-1,#2563eb)}
+.k-java{border-left:3px solid var(--chart-2,#16a34a)}
+.k-sys{border-left:3px solid var(--chart-3,#a3a3a3)}
+.k-art{border-left:3px solid var(--chart-4,#d97706)}
+.k-kill{border-left:3px solid var(--destructive,#dc2626)}
+.hbar{display:flex;align-items:center;gap:8px;margin:3px 0}
+.hbar .l{width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hbar .t{flex:1;background:var(--muted,#f5f5f5);border-radius:3px;height:14px}
+.hbar .t div{height:100%;border-radius:3px;background:var(--chart-1,#2563eb)}
+.hbar .n{width:80px;text-align:right}
+details{border-bottom:1px solid var(--border,#e5e5e5);padding:4px 0}
+summary{cursor:pointer}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+@media(max-width:760px){.two{grid-template-columns:1fr}}
+.regs{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:2px 12px;font-size:11px}
+.scroll{max-height:460px;overflow:auto}
+pre{margin:0;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}
+.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:11px;background:var(--muted,#f5f5f5)}
+.p-E,.p-F{color:var(--destructive,#dc2626)}.p-W{color:var(--chart-4,#d97706)}
+textarea{width:100%;height:160px;font-family:var(--font-mono,monospace);font-size:11px;background:var(--background,#fff);color:var(--foreground,#171717);border:1px solid var(--input,#d4d4d4);border-radius:6px}
+mark{background:var(--chart-4,#fde68a);color:inherit}
+</style>
+</head>
+<body>
+<div id="drop">
+  <b>拖入墓碑文件，或点击选择</b><br>
+  <span class="muted">支持 *.tombstone.pb（protobuf）、*.anr.txt / 文本墓碑；纯本地解析，不上传</span>
+  <input type="file" id="file" hidden>
+</div>
+<div id="app"></div>
+
+<script>
+'use strict';
+// ---------------- protobuf 解码 ----------------
+function decode(buf){
+  const out=[];let i=0;
+  const varint=()=>{let r=0n,s=0n,c;do{if(i>=buf.length)throw new Error('varint 越界');c=buf[i++];r|=BigInt(c&0x7f)<<s;s+=7n;}while(c&0x80);return r;};
+  while(i<buf.length){
+    const key=Number(varint()),f=key>>>3,wt=key&7;let v;
+    if(wt===0)v=varint();
+    else if(wt===2){const n=Number(varint());if(i+n>buf.length)throw new Error('长度越界 field '+f);v=buf.subarray(i,i+n);i+=n;}
+    else if(wt===1){let r=0n;for(let k=7;k>=0;k--)r=(r<<8n)|BigInt(buf[i+k]);v=r;i+=8;}
+    else if(wt===5){v=BigInt((buf[i]|buf[i+1]<<8|buf[i+2]<<16|buf[i+3]<<24)>>>0);i+=4;}
+    else throw new Error('不支持的 wire type '+wt+' @'+i);
+    out.push([f,v]);
+  }
+  return out;
+}
+function G(buf){const m={};for(const [f,v] of decode(buf))(m[f]||(m[f]=[])).push(v);return m;}
+const td=new TextDecoder('utf-8');
+const S=(g,f)=>g[f]?td.decode(g[f][0]):'';
+const N=(g,f)=>g[f]?Number(g[f][0]):0;
+const B=(g,f)=>g[f]?g[f][0]:0n;
+const SI=(g,f)=>{let v=B(g,f);if(v>=1n<<63n)v-=1n<<64n;return Number(BigInt.asIntN(32,v));};
+const hex=(v,w=16)=>BigInt.asUintN(64,v).toString(16).padStart(w,'0');
+
+const ARCH={0:'arm32',1:'arm64',2:'x86',3:'x86_64',4:'riscv64',5:'none'};
+const TOP_NAMES={1:'arch',2:'build_fingerprint',3:'revision',4:'timestamp',5:'pid',6:'tid',7:'uid',8:'selinux_label',9:'command_line',
+ 10:'signal_info',14:'abort_message',15:'causes',16:'threads',17:'memory_mappings',18:'log_buffers',19:'open_fds',
+ 20:'process_uptime',21:'crash_details',22:'page_size',23:'has_been_16kb_mode',24:'guest_arch',25:'guest_threads',26:'stack_history_buffer'};
+
+function parseFrame(b){const g=G(b);return{relPc:B(g,1),pc:B(g,2),sp:B(g,3),fn:S(g,4),off:B(g,5),file:S(g,6),mapOff:B(g,7),bid:S(g,8)};}
+function parseThread(b){
+  const g=G(b);
+  return{id:N(g,1),name:S(g,2),
+    regs:(g[3]||[]).map(r=>{const rg=G(r);return[S(rg,1),B(rg,2)];}),
+    frames:(g[4]||[]).map(parseFrame),
+    dumps:(g[5]||[]).map(d=>{const dg=G(d);return{reg:S(dg,1),map:S(dg,2),begin:B(dg,3),mem:dg[4]?dg[4][0]:new Uint8Array()};}),
+    notes:(g[7]||[]).map(x=>td.decode(x)),unreadable:(g[9]||[]).map(x=>td.decode(x))};
+}
+function parseTombstone(buf){
+  const raw=decode(buf),t={};for(const [f,v] of raw)(t[f]||(t[f]=[])).push(v);
+  const sizes={};for(const [f,v] of raw){const k=TOP_NAMES[f]||('#'+f);sizes[k]=(sizes[k]||0)+(v instanceof Uint8Array?v.length:1);}
+  const sg=t[10]?G(t[10][0]):{};
+  const threads=(t[16]||[]).map(e=>{const g=G(e);return parseThread(g[2][0]);});
+  return{
+    size:buf.length,sizes,arch:ARCH[N(t,1)],fp:S(t,2),revision:S(t,3),ts:S(t,4),pid:N(t,5),tid:N(t,6),uid:N(t,7),selinux:S(t,8),
+    cmd:(t[9]||[]).map(x=>td.decode(x)).join(' '),uptime:N(t,20),page:N(t,22),
+    signal:{num:SI(sg,1),name:S(sg,2),code:SI(sg,3),codeName:S(sg,4),hasSender:N(sg,5)!==0,senderUid:SI(sg,6),senderPid:SI(sg,7),hasFault:N(sg,8)!==0,fault:B(sg,9)},
+    abort:S(t,14),
+    causes:(t[15]||[]).map(c=>S(G(c),1)).filter(Boolean),
+    details:(t[21]||[]).map(c=>{const g=G(c);return[S(g,1),S(g,2)];}),
+    threads,
+    maps:(t[17]||[]).map(m=>{const g=G(m);return{begin:B(g,1),end:B(g,2),off:B(g,3),r:N(g,4),w:N(g,5),x:N(g,6),name:S(g,7),bid:S(g,8)};}),
+    logs:(t[18]||[]).map(lb=>{const g=G(lb);return{name:S(g,1),msgs:(g[2]||[]).map(m=>{const mg=G(m);return{ts:S(mg,1),pid:N(mg,2),tid:N(mg,3),prio:N(mg,4),tag:S(mg,5),msg:S(mg,6)};})};}),
+    fds:(t[19]||[]).map(f=>{const g=G(f);return{fd:SI(g,1),path:S(g,2),owner:S(g,3)};}),
+  };
+}
+
+// ---------------- 渲染 ----------------
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const cssv=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const COLORS=()=>[cssv('--chart-1')||'#2563eb',cssv('--chart-2')||'#16a34a',cssv('--chart-3')||'#a3a3a3',cssv('--chart-4')||'#d97706',cssv('--chart-5')||'#9333ea'];
+const kb=n=>n>=1048576?(n/1048576).toFixed(2)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
+const vsz=n=>n>=2**30?(n/2**30).toFixed(2)+' GB':n>=2**20?(n/2**20).toFixed(1)+' MB':(n/1024).toFixed(0)+' KB';
+const kind=f=>{
+  if(/^(__kill|tgkill|abort|raise|__rt_tgkill)$/.test(f.fn))return'kill';
+  if(/^\/data\/app\//.test(f.file)&&/\.so|\.apk!/.test(f.file))return'app';
+  if(/libart\.so/.test(f.file))return'art';
+  if(/dalvik|\.dex|\.jar|\.oat|\.odex|\.vdex|jit-cache/.test(f.file)||f.file==='')return'java';
+  return'sys';
+};
+const KIND_NAME={app:'App so',java:'Java/dex/JIT',art:'ART 运行时',sys:'系统库',kill:'信号/abort'};
+const SIG_EXPLAIN={
+  SI_USER:'信号由进程通过 kill() 主动发送（常见于自测触发或被其它进程杀），不是真实非法访问',
+  SI_TKILL:'通过 tgkill 发送，常见于 abort()；先看 abort_message',
+  SI_QUEUE:'通过 sigqueue 发送',
+  SEGV_MAPERR:'访问了未映射的地址：空指针 / 野指针 / 已释放内存',
+  SEGV_ACCERR:'访问权限不符：写只读内存、执行不可执行页等',
+  SEGV_MTESERR:'MTE 同步检测到内存标签不匹配（越界或 UAF）',
+  SEGV_MTEAERR:'MTE 异步检测到内存标签不匹配',
+  BUS_ADRALN:'地址未对齐访问',BUS_ADRERR:'访问不存在的物理地址（常见于 mmap 文件被截断）',
+  ILL_ILLOPC:'非法指令（常见于 __builtin_trap / 编译器插入的 brk）',ILL_ILLOPN:'非法操作数',
+  FPE_INTDIV:'整数除零',TRAP_BRKPT:'断点 / brk 指令',
+};
+const frameLine=(f,i)=>`#${String(i).padStart(2,'0')} pc ${hex(f.relPc)}  ${f.file}${f.fn?` (${f.fn}+${f.off})`:''}${f.bid?` (BuildId: ${f.bid})`:''}`;
+const frameRow=(f,i)=>`<tr class="fr k-${kind(f)}"><td class="mono muted">#${String(i).padStart(2,'0')}</td><td class="mono">${hex(f.relPc)}</td><td class="mono">${esc(f.file)}</td><td class="mono">${f.fn?esc(f.fn)+'+'+f.off:''}</td><td class="mono muted" style="font-size:10px">${esc(f.bid)}</td></tr>`;
+const FRAME_HEAD='<tr><th>#</th><th>rel pc</th><th>文件</th><th>函数+偏移</th><th>BuildId</th></tr>';
+
+function hbars(arr,fmt,lw){
+  const mx=Math.max(1,...arr.map(x=>x[1]));
+  return arr.map(x=>`<div class="hbar"><span class="l mono" title="${esc(x[0])}" style="width:${lw}px">${esc(x[0])}</span><span class="t"><div style="width:${x[1]/mx*100}%"></div></span><span class="n">${fmt(x[1])}</span></div>`).join('');
+}
+const count=(arr,keyFn)=>{const m=new Map();for(const x of arr){const k=keyFn(x);m.set(k,(m.get(k)||0)+1);}return[...m].sort((a,b)=>b[1]-a[1]);};
+const sumBy=(arr,keyFn,valFn)=>{const m=new Map();for(const x of arr){const k=keyFn(x);m.set(k,(m.get(k)||0)+valFn(x));}return[...m].sort((a,b)=>b[1]-a[1]);};
+
+function textTombstone(T,allThreads){
+  const s=T.signal,lines=['*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***',
+    `Build fingerprint: '${T.fp}'`,`Revision: '${T.revision}'`,`ABI: '${T.arch}'`,`Timestamp: ${T.ts}`,`Process uptime: ${T.uptime}s`,
+    `Cmdline: ${T.cmd}`];
+  const ct=T.threads.find(t=>t.id===T.tid);
+  lines.push(`pid: ${T.pid}, tid: ${T.tid}, name: ${ct?ct.name:''}  >>> ${T.cmd} <<<`,`uid: ${T.uid}`);
+  lines.push(`signal ${s.num} (${s.name}), code ${s.code} (${s.codeName})${s.hasSender?`, sender pid ${s.senderPid}, uid ${s.senderUid}`:''}, fault addr ${s.hasFault?'0x'+hex(s.fault):'--------'}`);
+  if(T.abort)lines.push(`Abort message: '${T.abort}'`);
+  for(const c of T.causes)lines.push(`Cause: ${c}`);
+  const dump=t=>{
+    if(t.regs.length){const r=t.regs.map(([n,v])=>`${n.padStart(4)} ${hex(v)}`);for(let i=0;i<r.length;i+=4)lines.push('    '+r.slice(i,i+4).join('  '));}
+    for(const n of t.notes)lines.push('  NOTE: '+n);
+    lines.push('','backtrace:');t.frames.forEach((f,i)=>lines.push('      '+frameLine(f,i)));
+  };
+  if(ct)dump(ct);
+  if(allThreads)for(const t of T.threads){if(t===ct)continue;lines.push('','--- --- --- --- --- --- --- --- --- --- --- --- --- --- --- ---',`pid: ${T.pid}, tid: ${t.id}, name: ${t.name}  >>> ${T.cmd} <<<`);dump(t);}
+  return lines.join('\n')+'\n';
+}
+
+function download(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+
+function hexDump(d){
+  const out=[];for(let i=0;i<d.mem.length;i+=16){
+    const row=d.mem.subarray(i,i+16);
+    out.push(hex(d.begin+BigInt(i))+'  '+[...row].map(b=>b.toString(16).padStart(2,'0')).join(' ').padEnd(48)+'  '+[...row].map(b=>b>=32&&b<127?String.fromCharCode(b):'.').join(''));
+  }return out.join('\n');
+}
+
+function renderTombstone(T,fileName){
+  const C=COLORS(),s=T.signal,ct=T.threads.find(t=>t.id===T.tid)||T.threads[0];
+  let faultMap=null;
+  if(s.hasFault)faultMap=T.maps.find(m=>s.fault>=m.begin&&s.fault<m.end);
+  const appSo=ct?ct.frames.find(f=>kind(f)==='app'):null;
+  let h=`<div class="sig"><div><div class="big">${esc(s.name)} (${s.num})</div><div class="mono">code ${s.code} · ${esc(s.codeName)}${s.hasFault?' · fault addr 0x'+hex(s.fault):''}${s.hasSender?` · sender pid ${s.senderPid} uid ${s.senderUid}`:''}</div></div>
+    <div style="flex:1;min-width:240px">${esc(SIG_EXPLAIN[s.codeName]||'')}
+    ${s.hasFault&&s.fault<0x1000n?'<div class="warn">fault 地址小于 0x1000：基本是<b>空指针</b>（或空指针 + 小偏移的成员访问）</div>':''}
+    ${s.hasFault?`<div class="muted">fault 地址所在映射：<span class="mono">${faultMap?esc(faultMap.name||'[anon]')+` (${faultMap.r?'r':'-'}${faultMap.w?'w':'-'}${faultMap.x?'x':'-'})`:'无（未映射）'}</span></div>`:''}
+    <div><span class="muted">abort_message：</span>${T.abort?`<b class="mono">${esc(T.abort)}</b>`:'无'}</div>
+    ${T.causes.map(c=>`<div><span class="muted">cause：</span>${esc(c)}</div>`).join('')}
+    ${T.details.map(([k,v])=>`<div><span class="muted">${esc(k)}：</span>${esc(v)}</div>`).join('')}
+    ${appSo?`<div class="warn">崩溃栈中第一个 App so 帧：<span class="mono">${esc(appSo.file.split('/').pop())} +0x${hex(appSo.relPc,1)}</span>，用对应 BuildId 的未 strip so 符号化</div>`:''}
+    </div></div>
+  <div class="grid" style="margin-top:10px">
+    <div class="kv"><b>文件</b><span class="mono">${esc(fileName)}</span> · ${kb(T.size)}</div>
+    <div class="kv"><b>进程</b><span class="mono">${esc(T.cmd)}</span></div>
+    <div class="kv"><b>时间</b>${esc(T.ts.slice(0,23))}</div>
+    <div class="kv"><b>pid / tid / uid</b><span class="mono">${T.pid} / ${T.tid} / ${T.uid}</span></div>
+    <div class="kv"><b>进程运行时长</b>${T.uptime>=60?(T.uptime/60).toFixed(1)+' 分钟':T.uptime+' 秒'}</div>
+    <div class="kv"><b>架构 / 页大小</b>${T.arch} / ${T.page||'-'}</div>
+    <div class="kv" style="grid-column:1/-1"><b>build fingerprint</b><span class="mono">${esc(T.fp)}</span></div>
+  </div>
+  <div class="toolbar"><button id="cpCrash">复制崩溃线程文本（可给 ndk-stack）</button><button id="dlAll">下载完整文本墓碑</button><span id="cpMsg" class="muted"></span></div>
+  <textarea id="cpBox" class="hide" style="display:none" readonly></textarea>`;
+
+  const tot=Object.values(T.sizes).reduce((a,b)=>a+b,0);
+  const parts=Object.entries(T.sizes).sort((a,b)=>b[1]-a[1]);
+  const big=parts.filter(p=>p[1]/tot>=0.005),rest=tot-big.reduce((a,p)=>a+p[1],0);
+  if(rest>0)big.push(['其它字段',rest]);
+  h+=`<h2>文件体积构成</h2><div class="bar">${big.map((p,i)=>`<div title="${p[0]} ${kb(p[1])}" style="width:${p[1]/tot*100}%;background:${C[i%5]}"></div>`).join('')}</div>
+    <div class="legend">${big.map((p,i)=>`<span><i style="background:${C[i%5]}"></i>${p[0]} ${kb(p[1])} (${(p[1]/tot*100).toFixed(1)}%)</span>`).join('')}</div>`;
+
+  if(ct){
+    h+=`<h2>崩溃线程 tid=${ct.id}「${esc(ct.name)}」· ${ct.frames.length} 帧</h2>
+    <div class="legend" style="margin-bottom:6px">${Object.entries(KIND_NAME).map(([k,v])=>`<span class="k-${k}" style="padding-left:6px">${v}</span>`).join('')}
+      <label><input type="checkbox" id="foldArt" checked> 折叠 ART 解释器帧</label></div>
+    <table id="ctab"></table>
+    ${ct.notes.length?`<div class="warn">${ct.notes.map(esc).join('<br>')}</div>`:''}
+    ${ct.unreadable.length?`<div class="warn">无法读取的 ELF：${ct.unreadable.map(esc).join(', ')}</div>`:''}
+    <details><summary>寄存器（${ct.regs.length}）</summary><div class="regs mono">${ct.regs.map(([n,v])=>`<span><span class="muted">${esc(n)}</span> ${hex(v)}</span>`).join('')}</div></details>
+    ${ct.dumps.length?`<details><summary>寄存器附近内存（${ct.dumps.length} 段）</summary>${ct.dumps.map(d=>`<div class="muted" style="margin-top:6px">${esc(d.reg)} → ${esc(d.map||'[anon]')}</div><pre class="mono">${esc(hexDump(d))}</pre>`).join('')}</details>`:''}`;
+  }
+
+  const groupName=n=>n.replace(/[-_#:]?\d+$/,'*');
+  h+=`<h2>全部线程（${T.threads.length}）</h2><div class="two">
+    <div><div class="muted">按线程名分组（末尾数字合并为 *）</div>${hbars(count(T.threads,t=>groupName(t.name)).slice(0,25),n=>n,160)}</div>
+    <div><div class="toolbar" style="margin-top:0"><input id="tq" placeholder="搜索线程名 / tid / so / 函数…" style="flex:1"></div><div id="tl" class="scroll"></div></div></div>`;
+
+  if(T.logs.some(l=>l.msgs.length)){
+    h+=`<h2>logcat（${T.logs.map(l=>l.name+' '+l.msgs.length).join('，')}）</h2>
+    <div class="toolbar"><select id="lb">${T.logs.map((l,i)=>`<option value="${i}">${esc(l.name)}</option>`).join('')}</select>
+    <select id="lp"><option value="0">全部级别</option><option value="4">I+</option><option value="5">W+</option><option value="6">E+</option></select>
+    <label><input type="checkbox" id="lself" checked> 仅本进程</label><input id="lq" placeholder="过滤 tag / 内容" style="flex:1"></div>
+    <div id="ll" class="scroll"></div>`;
+  }else{
+    h+=`<h2>logcat</h2><div class="muted">该墓碑未附带日志（部分 ROM / user 版本不写入），请结合 App 自身日志排查。</div>`;
+  }
+
+  const mapKind=m=>{const n=m.name;if(/\.so(\s|$)|\.so\b/.test(n))return'so';if(/\.(dex|odex|oat|vdex|art|apk|jar)\b/.test(n))return'dex/oat/apk';if(/dalvik/.test(n))return'dalvik 堆';if(/stack/.test(n))return'栈';if(!n||/^\[anon|^\/dev\/ashmem|^\/memfd/.test(n))return'匿名 / ashmem / memfd';return'其它';};
+  const sz=m=>Number(m.end-m.begin);
+  h+=`<h2>内存映射（${T.maps.length} 条，按虚拟地址空间统计）与 fd（${T.fds.length}）</h2><div class="two">
+    <div><div class="muted">按类型</div>${hbars(sumBy(T.maps,mapKind,sz),vsz,150)}
+      <div class="muted" style="margin-top:10px">最大的 15 个映射</div>${hbars(sumBy(T.maps,m=>m.name||'[anon]',sz).slice(0,15).map(([k,v])=>[k.split('/').pop()||k,v]),vsz,200)}
+      <details><summary>搜索全部映射</summary><input id="mq" placeholder="例如 libuki 或 地址 7b99afc74c" style="width:100%;margin:6px 0"><div id="ml" class="scroll"></div></details></div>
+    <div><div class="muted">fd 按类型</div>${hbars(count(T.fds,f=>{const p=f.path;return p.startsWith('socket:')?'socket':p.startsWith('pipe:')?'pipe':p.startsWith('anon_inode:')?p.replace(/^anon_inode:\[?|\]$/g,'anon:'):p.startsWith('/dev/')?'/dev':'文件';}),n=>n,150)}
+      <details><summary>全部 fd</summary><div class="scroll"><table>${T.fds.map(f=>`<tr><td class="mono">${f.fd}</td><td class="mono">${esc(f.path)}</td><td class="muted">${esc(f.owner)}</td></tr>`).join('')}</table></div></details></div></div>`;
+
+  $('app').innerHTML=h;
+
+  // 崩溃线程表
+  const renderCrash=()=>{
+    if(!ct)return;const fold=$('foldArt').checked;let rows=FRAME_HEAD,skip=0;
+    const flush=()=>{if(skip)rows+=`<tr><td></td><td colspan="4" class="muted">… 折叠 ${skip} 个 ART 帧</td></tr>`;skip=0;};
+    ct.frames.forEach((f,i)=>{if(fold&&kind(f)==='art'){skip++;return;}flush();rows+=frameRow(f,i);});flush();
+    $('ctab').innerHTML=rows;
+  };
+  if(ct){$('foldArt').onchange=renderCrash;renderCrash();}
+
+  // 线程列表
+  const sorted=[...T.threads].sort((a,b)=>(b.id===T.tid)-(a.id===T.tid)||a.id-b.id);
+  const renderThreads=()=>{
+    const q=$('tq').value.trim().toLowerCase();
+    $('tl').innerHTML=sorted.filter(t=>!q||(t.name+' '+t.id+' '+t.frames.map(f=>f.file+' '+f.fn).join(' ')).toLowerCase().includes(q)).map(t=>{
+      const top=t.frames.find(f=>!/libc\.so/.test(f.file))||t.frames[0];
+      return `<details${t.id===T.tid&&!q?'':''}><summary><span class="mono">${t.id}</span> <b>${esc(t.name)}</b> ${t.id===T.tid?'<span class="tag" style="color:var(--destructive,#dc2626)">崩溃线程</span>':''} <span class="muted mono" style="font-size:11px">${esc(top?(top.fn||top.file.split('/').pop()):'')}</span></summary><table>${FRAME_HEAD}${t.frames.map(frameRow).join('')}</table></details>`;
+    }).join('')||'<div class="muted">无匹配</div>';
+  };
+  $('tq').oninput=renderThreads;renderThreads();
+
+  // 日志
+  if($('ll')){
+    const P='?? VDIWEFS';
+    const renderLogs=()=>{
+      const l=T.logs[+$('lb').value],minP=+$('lp').value,self=$('lself').checked,q=$('lq').value.toLowerCase();
+      const rows=l.msgs.filter(m=>m.prio>=minP&&(!self||m.pid===T.pid)&&(!q||(m.tag+' '+m.msg).toLowerCase().includes(q)));
+      $('ll').innerHTML=`<div class="muted">${rows.length} 条</div><table>${rows.map(m=>`<tr class="p-${P[m.prio]||'?'}"><td class="mono muted" style="white-space:nowrap">${esc(m.ts)}</td><td class="mono">${m.pid}/${m.tid}</td><td>${P[m.prio]||m.prio}</td><td class="mono">${esc(m.tag)}</td><td class="mono">${esc(m.msg)}</td></tr>`).join('')}</table>`;
+    };
+    ['lb','lp','lself','lq'].forEach(id=>$(id).oninput=$(id).onchange=renderLogs);renderLogs();
+  }
+
+  // 映射搜索
+  const renderMaps=()=>{
+    const q=$('mq').value.trim().toLowerCase();let addr=null;
+    if(/^(0x)?[0-9a-f]{6,16}$/.test(q))addr=BigInt('0x'+q.replace(/^0x/,''));
+    const list=T.maps.filter(m=>!q||(addr!==null?(addr>=m.begin&&addr<m.end):m.name.toLowerCase().includes(q))).slice(0,500);
+    $('ml').innerHTML=`<table>${list.map(m=>`<tr><td class="mono">${hex(m.begin,12)}-${hex(m.end,12)}</td><td class="mono">${m.r?'r':'-'}${m.w?'w':'-'}${m.x?'x':'-'}</td><td class="mono">${vsz(Number(m.end-m.begin))}</td><td class="mono">${esc(m.name)}</td><td class="mono muted" style="font-size:10px">${esc(m.bid)}</td></tr>`).join('')}</table>${list.length===500?'<div class="muted">仅显示前 500 条</div>':''}`;
+  };
+  $('mq').oninput=renderMaps;renderMaps();
+
+  // 导出
+  $('cpCrash').onclick=async()=>{
+    const text=textTombstone(T,false);
+    try{await navigator.clipboard.writeText(text);$('cpMsg').textContent='已复制';}
+    catch(e){const box=$('cpBox');box.style.display='block';box.value=text;box.select();$('cpMsg').textContent='剪贴板不可用，已在下方文本框中选中，请手动复制';}
+  };
+  $('dlAll').onclick=()=>download(fileName.replace(/\.pb$/,'')+'.txt',textTombstone(T,true));
+}
+
+function renderText(text,fileName){
+  const isAnr=/----- pid \d+ at /.test(text)||/\.anr\.txt$/.test(fileName);
+  const blocks=isAnr?text.split(/\n(?=")/):[text];
+  let h=`<div class="grid"><div class="kv"><b>文件</b><span class="mono">${esc(fileName)}</span> · ${kb(text.length)}</div><div class="kv"><b>类型</b>${isAnr?'ANR traces（文本）':'文本'}</div></div>
+    <div class="toolbar"><input id="xq" placeholder="搜索…" style="flex:1"></div><div id="xl"></div>`;
+  $('app').innerHTML=h;
+  const render=()=>{
+    const q=$('xq').value.toLowerCase();
+    const hl=s=>q?esc(s).replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),m=>`<mark>${m}</mark>`):esc(s);
+    if(!isAnr){$('xl').innerHTML=`<pre class="mono">${hl(text)}</pre>`;return;}
+    $('xl').innerHTML=blocks.filter(b=>!q||b.toLowerCase().includes(q)).map((b,i)=>{
+      const first=b.split('\n')[0];const main=/^"main"/.test(first);
+      return `<details ${main||i===0?'open':''}><summary class="mono">${esc(first.slice(0,160))}</summary><pre class="mono">${hl(b)}</pre></details>`;
+    }).join('');
+  };
+  $('xq').oninput=render;render();
+}
+
+async function openFile(file){
+  const buf=new Uint8Array(await file.arrayBuffer());
+  try{
+    const head=td.decode(buf.subarray(0,64));
+    if(/^\*\*\* \*\*\*|^-----|^Build fingerprint|^\s*"|^Subject:/.test(head)||/\.txt$/.test(file.name)){renderText(td.decode(buf),file.name);return;}
+    const T=parseTombstone(buf);
+    if(!T.threads.length&&!T.signal.name)throw new Error('没有解析到线程和信号，可能不是 tombstone protobuf');
+    renderTombstone(T,file.name);
+  }catch(e){
+    $('app').innerHTML=`<div class="warn">解析失败：${esc(e.message)}</div>`;console.error(e);
+  }
+}
+
+const drop=$('drop'),inp=$('file');
+drop.onclick=()=>inp.click();
+inp.onchange=()=>inp.files[0]&&openFile(inp.files[0]);
+['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over');}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over');}));
+drop.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];if(f)openFile(f);});
+document.addEventListener('dragover',e=>e.preventDefault());
+document.addEventListener('drop',e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f)openFile(f);});
+</script>
+</body>
+</html>
